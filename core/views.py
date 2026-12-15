@@ -1,7 +1,7 @@
 import csv
 import secrets
 import string
-from datetime import timedelta
+from datetime import date, datetime, timedelta
 
 from django.conf import settings
 from django.http import HttpResponse
@@ -12,8 +12,8 @@ from django.contrib.admin.views.decorators import staff_member_required
 from django.contrib.auth.models import User
 from django.contrib import messages
 from django.db import transaction
-from django.db.models import Case, Count, DateField, F, Max, Min, Prefetch, Q, When
-from django.db.models.functions import ExtractYear, TruncDate
+from django.db.models import Case, Count, DateField, F, Max, Min, OuterRef, Prefetch, Q, Subquery, When
+from django.db.models.functions import Coalesce, ExtractYear, TruncDate
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import format_html
@@ -102,6 +102,148 @@ def _leaderboard_qs():
         .filter(completed_count__gt=0)
         .order_by('-completed_count')
     )
+
+
+# ---------------------------------------------------------------------------
+# Monthly visit reporting helpers
+# ---------------------------------------------------------------------------
+
+def _add_months(month, count):
+    index = month.year * 12 + (month.month - 1) + count
+    return date(index // 12, index % 12 + 1, 1)
+
+
+def _month_bounds(month):
+    """Return aware [start, end) datetimes for a calendar month in local time."""
+    tz = timezone.get_current_timezone()
+    start = timezone.make_aware(datetime(month.year, month.month, 1), tz)
+    nxt = _add_months(month, 1)
+    end = timezone.make_aware(datetime(nxt.year, nxt.month, 1), tz)
+    return start, end
+
+
+def _completed_visits_qs():
+    """Completed assignments annotated with the date the visit happened.
+
+    The visit date is the earliest visit report's Date of Visit, so a volunteer
+    correcting the date moves the visit to the right month. Assignments that
+    staff marked visited without a report fall back to their completed date.
+    """
+    first_visit = (
+        VisitNote.objects
+        .filter(assignment=OuterRef('pk'))
+        .order_by('visit_date')
+        .values('visit_date')[:1]
+    )
+    return (
+        Assignment.objects
+        .filter(status=Assignment.STATUS_COMPLETED)
+        .annotate(visit_at=Coalesce(Subquery(first_visit), 'completed_date'))
+        .filter(visit_at__isnull=False)
+    )
+
+
+def _report_period(request):
+    """Resolve the ?period= choice into (key, label, months, options).
+
+    Supported values: "12" (last 12 months, the default) or a calendar year.
+    """
+    current = date(timezone.localdate().year, timezone.localdate().month, 1)
+    earliest = _completed_visits_qs().aggregate(first=Min('visit_at'))['first']
+    first_year = timezone.localtime(earliest).year if earliest else current.year
+    years = list(range(current.year, first_year - 1, -1))
+    options = [('12', 'Last 12 months')] + [(str(y), str(y)) for y in years]
+
+    key = request.GET.get('period', '12')
+    if key.isdigit() and len(key) == 4 and int(key) in years:
+        year = int(key)
+        last = 12 if year < current.year else current.month
+        months = [date(year, m, 1) for m in range(1, last + 1)]
+        label = str(year)
+    else:
+        key = '12'
+        months = [_add_months(current, offset) for offset in range(-11, 1)]
+        label = 'Last 12 months'
+    return key, label, months, options
+
+
+def _visits_in_months(months):
+    start, _ = _month_bounds(months[0])
+    _, end = _month_bounds(months[-1])
+    visits = (
+        _completed_visits_qs()
+        .filter(visit_at__gte=start, visit_at__lt=end,
+                volunteer__is_staff=False, volunteer__is_superuser=False)
+        .select_related('company', 'volunteer')
+        .order_by('visit_at')
+    )
+    for visit in visits:
+        local = timezone.localtime(visit.visit_at)
+        visit.visit_month = date(local.year, local.month, 1)
+    return visits
+
+
+def _person_name(user):
+    return user.get_full_name() or user.username
+
+
+def _csv_response(filename):
+    response = HttpResponse(content_type='text/csv')
+    response['Content-Disposition'] = f'attachment; filename="{filename}"'
+    return response
+
+
+def _overdue_volunteers_qs(cutoff_45):
+    return (
+        User.objects
+        .filter(
+            is_active=True,
+            is_staff=False,
+            assignments__status=Assignment.STATUS_ACTIVE,
+            assignments__company__is_archived=False,
+        )
+        .annotate(
+            last_visit=Max('assignments__visit_notes__visit_date'),
+            oldest_active=Min('assignments__assigned_date',
+                              filter=Q(assignments__status=Assignment.STATUS_ACTIVE)),
+        )
+        # oldest_active guard gives newly-assigned volunteers a 45-day grace period
+        .filter(
+            Q(last_visit__lt=cutoff_45) | Q(last_visit__isnull=True),
+            oldest_active__lt=cutoff_45,
+        )
+        .distinct()
+    )
+
+
+def _attach_overdue_assignments(volunteers, cutoff_45):
+    """Attach each volunteer's overdue companies as vol.overdue_assignments.
+
+    A company is overdue when its active assignment is more than 45 days old
+    and has no visit report dated within the last 45 days.
+    """
+    by_volunteer = {vol.pk: [] for vol in volunteers}
+    overdue = (
+        Assignment.objects
+        .filter(
+            volunteer_id__in=by_volunteer.keys(),
+            status=Assignment.STATUS_ACTIVE,
+            company__is_archived=False,
+            assigned_date__lt=cutoff_45,
+        )
+        .annotate(
+            last_visit=Max('visit_notes__visit_date'),
+            attempt_count=Count('contact_attempts', distinct=True),
+        )
+        .filter(Q(last_visit__lt=cutoff_45) | Q(last_visit__isnull=True))
+        .select_related('company')
+        .order_by('assigned_date')
+    )
+    for assignment in overdue:
+        by_volunteer[assignment.volunteer_id].append(assignment)
+    for vol in volunteers:
+        vol.overdue_assignments = by_volunteer[vol.pk]
+    return volunteers
 
 
 # ---------------------------------------------------------------------------
@@ -1037,9 +1179,72 @@ def badge_list(request):
 # Leaderboard
 # ---------------------------------------------------------------------------
 
+def _leaderboard_monthly(months):
+    """Companies visited per month (newest first) for the leaderboard."""
+    visits = _visits_in_months(months)
+    rows = {month: {'month': month, 'visits': [], 'counts': {}} for month in months}
+    for visit in visits:
+        row = rows[visit.visit_month]
+        row['visits'].append(visit)
+        row['counts'][visit.volunteer] = row['counts'].get(visit.volunteer, 0) + 1
+    result = []
+    for month in reversed(months):
+        row = rows[month]
+        row['total'] = len(row['visits'])
+        row['volunteer_count'] = len(row['counts'])
+        top = max(row['counts'].values(), default=0)
+        row['top_count'] = top
+        row['top_volunteers'] = sorted(
+            (_person_name(user) for user, count in row['counts'].items() if count == top and top),
+        )
+        result.append(row)
+    return result
+
+
 @login_required
 def leaderboard(request):
-    return render(request, 'core/leaderboard.html', {'users': _leaderboard_qs()})
+    period, period_label, months, period_options = _report_period(request)
+    monthly = _leaderboard_monthly(months)
+    return render(request, 'core/leaderboard.html', {
+        'users': _leaderboard_qs(),
+        'monthly': monthly,
+        'monthly_total': sum(row['total'] for row in monthly),
+        'period': period,
+        'period_label': period_label,
+        'period_options': period_options,
+    })
+
+
+@staff_member_required
+def staff_leaderboard_monthly_export(request):
+    period, period_label, months, _ = _report_period(request)
+    monthly = _leaderboard_monthly(months)
+    response = _csv_response(f'companies_visited_by_month_{period_label.lower().replace(" ", "_")}.csv')
+    writer = csv.writer(response)
+    writer.writerow(['Companies Visited by Month', period_label])
+    writer.writerow([])
+    writer.writerow(['Month', 'Companies Visited', 'Volunteers Visiting', 'Top Volunteer(s)'])
+    for row in monthly:
+        writer.writerow([
+            row['month'].strftime('%b %Y'),
+            row['total'],
+            row['volunteer_count'],
+            '; '.join(row['top_volunteers']),
+        ])
+    writer.writerow(['Total', sum(row['total'] for row in monthly), '', ''])
+    writer.writerow([])
+    writer.writerow(['Month', 'Visit Date', 'Company', 'City', 'Industry', 'Volunteer'])
+    for row in monthly:
+        for visit in sorted(row['visits'], key=lambda v: v.visit_at):
+            writer.writerow([
+                row['month'].strftime('%b %Y'),
+                timezone.localtime(visit.visit_at).strftime('%Y-%m-%d'),
+                visit.company.name,
+                visit.company.city,
+                visit.company.industry,
+                _person_name(visit.volunteer),
+            ])
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -1201,26 +1406,10 @@ def staff_dashboard(request):
         .count()
     )
 
-    overdue_volunteers = list(
-        User.objects
-        .filter(
-            is_active=True,
-            is_staff=False,
-            assignments__status=Assignment.STATUS_ACTIVE,
-            assignments__company__is_archived=False,
-        )
-        .annotate(
-            last_visit=Max('assignments__visit_notes__visit_date'),
-            oldest_active=Min('assignments__assigned_date',
-                              filter=Q(assignments__status=Assignment.STATUS_ACTIVE)),
-        )
-        # oldest_active guard gives newly-assigned volunteers a 45-day grace period
-        .filter(
-            Q(last_visit__lt=cutoff_45) | Q(last_visit__isnull=True),
-            oldest_active__lt=cutoff_45,
-        )
-        .distinct()
-        .order_by('first_name', 'last_name')[:8]
+    overdue_qs = _overdue_volunteers_qs(cutoff_45)
+    overdue_volunteers = _attach_overdue_assignments(
+        list(overdue_qs.order_by('first_name', 'last_name')[:8]),
+        cutoff_45,
     )
 
     context = {
@@ -1239,7 +1428,7 @@ def staff_dashboard(request):
         ).count(),
         'total_volunteers':   User.objects.filter(is_active=True, is_staff=False).count(),
         'not_visited_60d':    not_visited_60d,
-        'overdue_count':      len(overdue_volunteers),
+        'overdue_count':      overdue_qs.count(),
         'overdue_volunteers': overdue_volunteers,
         'bbv_overdue_count':    _bbv_overdue_count(cutoff_90),
         'pending_requests_count': AssignmentRequest.objects.filter(status=AssignmentRequest.STATUS_PENDING).count(),
@@ -1352,15 +1541,88 @@ def staff_volunteer_detail(request, pk):
         .select_related('assignment__company')
         .order_by('-attempt_date')
     )
+    status_filter = request.GET.get('status', 'all')
+    status_choices = [
+        ('all', 'All'),
+        (Assignment.STATUS_ACTIVE, 'Active'),
+        (Assignment.STATUS_COMPLETED, 'Completed'),
+        (Assignment.STATUS_LOST, 'Lost'),
+    ]
+    if status_filter not in dict(status_choices):
+        status_filter = 'all'
+    first_visit = (
+        VisitNote.objects
+        .filter(assignment=OuterRef('pk'))
+        .order_by('visit_date')
+        .values('visit_date')[:1]
+    )
+    shown_assignments = assignments.annotate(
+        visit_at=Coalesce(Subquery(first_visit), 'completed_date'),
+    )
+    if status_filter != 'all':
+        shown_assignments = shown_assignments.filter(status=status_filter)
     return render(request, 'core/staff_volunteer_detail.html', {
         'volunteer': volunteer,
-        'assignments': assignments,
+        'assignments': shown_assignments,
+        'status_filter': status_filter,
+        'status_choices': status_choices,
+        'all_assignment_count': assignments.count(),
         'visit_notes': visit_notes,
         'contact_attempts': contact_attempts,
         'visit_count': assignments.filter(status=Assignment.STATUS_COMPLETED).count(),
         'visit_report_count': visit_notes.count(),
         'active_count': assignments.filter(status=Assignment.STATUS_ACTIVE).count(),
         'lost_count': assignments.filter(status=Assignment.STATUS_LOST).count(),
+    })
+
+
+@staff_member_required
+def staff_volunteer_monthly(request):
+    """Completed visits per volunteer per month, with CSV export."""
+    period, period_label, months, period_options = _report_period(request)
+    visits = _visits_in_months(months)
+    month_index = {month: i for i, month in enumerate(months)}
+
+    volunteers = {
+        vol.pk: vol
+        for vol in User.objects.filter(is_active=True, is_staff=False)
+    }
+    counts = {}
+    for visit in visits:
+        volunteers.setdefault(visit.volunteer_id, visit.volunteer)
+        row = counts.setdefault(visit.volunteer_id, [0] * len(months))
+        row[month_index[visit.visit_month]] += 1
+
+    rows = []
+    for pk, vol in volunteers.items():
+        row_counts = counts.get(pk, [0] * len(months))
+        rows.append({'volunteer': vol, 'counts': row_counts, 'total': sum(row_counts)})
+    rows.sort(key=lambda r: (r['volunteer'].first_name.lower(), r['volunteer'].last_name.lower(),
+                             r['volunteer'].username.lower()))
+    month_totals = [sum(r['counts'][i] for r in rows) for i in range(len(months))]
+    grand_total = sum(month_totals)
+
+    if request.GET.get('export') == 'csv':
+        response = _csv_response(f'completed_visits_by_volunteer_{period_label.lower().replace(" ", "_")}.csv')
+        writer = csv.writer(response)
+        writer.writerow(['Volunteer', 'Email', 'Status'] + [m.strftime('%b %Y') for m in months] + ['Total'])
+        for row in rows:
+            vol = row['volunteer']
+            writer.writerow(
+                [_person_name(vol), vol.email, 'Active' if vol.is_active else 'Removed']
+                + row['counts'] + [row['total']]
+            )
+        writer.writerow(['Total', '', ''] + month_totals + [grand_total])
+        return response
+
+    return render(request, 'core/staff_volunteer_monthly.html', {
+        'rows': rows,
+        'months': months,
+        'month_totals': month_totals,
+        'grand_total': grand_total,
+        'period': period,
+        'period_label': period_label,
+        'period_options': period_options,
     })
 
 

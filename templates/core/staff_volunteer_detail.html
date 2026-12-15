@@ -67,23 +67,43 @@
   </a>
 </div>
 
-<div class="card mb-4">
-  <div class="card-header py-3"><i class="bi bi-clock-history me-2"></i>Assignment History</div>
+<div class="card mb-4" id="assignments">
+  <div class="card-header py-3 d-flex justify-content-between align-items-center flex-wrap gap-2">
+    <span><i class="bi bi-clock-history me-2"></i>Companies</span>
+    <div class="d-flex gap-1 flex-wrap">
+      {% for value, label in status_choices %}
+      <a href="?status={{ value }}#assignments"
+         class="btn btn-sm {% if status_filter == value %}btn-secondary{% else %}btn-outline-secondary{% endif %}">
+        {{ label }}
+        <span class="badge {% if status_filter == value %}bg-light text-dark{% else %}bg-secondary{% endif %} ms-1">{% if value == 'all' %}{{ all_assignment_count }}{% elif value == 'active' %}{{ active_count }}{% elif value == 'completed' %}{{ visit_count }}{% else %}{{ lost_count }}{% endif %}</span>
+      </a>
+      {% endfor %}
+    </div>
+  </div>
   <div class="card-body p-0">
     <div class="table-responsive">
       <table class="table table-hover align-middle mb-0 small">
-        <thead class="table-light"><tr><th>Company</th><th>Status</th><th>Assigned</th><th>Visit Reports</th><th>Attempts</th><th></th></tr></thead>
+        <thead class="table-light"><tr><th>Company</th><th>Status</th><th>Assigned</th><th>Visited</th><th>Visit Reports</th><th>Attempts</th><th></th></tr></thead>
         <tbody>
           {% for assignment in assignments %}
           <tr>
             <td class="fw-semibold">{{ assignment.company.name }}</td>
-            <td>{{ assignment.get_status_display }}</td>
+            <td>
+              {% if assignment.status == 'active' %}<span class="badge rounded-pill" style="background:var(--edawn-teal);">Active</span>
+              {% elif assignment.status == 'completed' %}<span class="badge bg-success rounded-pill">Completed</span>
+              {% elif assignment.status == 'lost' %}<span class="badge bg-danger rounded-pill">Lost</span>
+              {% else %}<span class="badge bg-light text-muted rounded-pill">{{ assignment.get_status_display }}</span>{% endif %}
+            </td>
             <td>{{ assignment.assigned_date|date:"M j, Y" }}</td>
+            <td>{% if assignment.status == 'completed' and assignment.visit_at %}{{ assignment.visit_at|date:"M j, Y" }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
             <td>{{ assignment.visit_report_count }}</td>
             <td>{{ assignment.attempt_count }}</td>
-            <td class="text-end"><a href="{% url 'company_detail' assignment.pk %}" class="btn btn-sm btn-outline-secondary">Open</a></td>
+            <td class="text-end text-nowrap">
+              <a href="{% url 'staff_company_detail' assignment.company.pk %}" class="btn btn-sm btn-outline-secondary">Company</a>
+              <a href="{% url 'company_detail' assignment.pk %}" class="btn btn-sm btn-outline-secondary">Open</a>
+            </td>
           </tr>
-          {% empty %}<tr><td colspan="6" class="text-center text-muted py-4">No assignment history.</td></tr>{% endfor %}
+          {% empty %}<tr><td colspan="7" class="text-center text-muted py-4">{% if status_filter == 'all' %}No assignment history.{% else %}No {{ status_filter }} companies.{% endif %}</td></tr>{% endfor %}
         </tbody>
       </table>
     </div>

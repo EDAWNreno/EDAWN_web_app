@@ -1733,3 +1733,205 @@ class NoticeEmailTests(TestCase):
         )
         response = self.client.get(reverse('staff_notice_edit', args=[notice.pk]))
         self.assertNotContains(response, 'Email this notice to all volunteers')
+
+
+@override_settings(
+    EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
+    SECURE_SSL_REDIRECT=False,
+)
+class StaffReportingTests(TestCase):
+    """Monthly reports, per-volunteer status views and overdue drill-down."""
+
+    def setUp(self):
+        self.staff = User.objects.create_user(
+            username='report-admin', password='test-pass', is_staff=True, first_name='Kim',
+        )
+        self.alice = User.objects.create_user(
+            username='alice', password='test-pass', first_name='Alice', last_name='Able',
+        )
+        self.bob = User.objects.create_user(
+            username='bob', password='test-pass', first_name='Bob', last_name='Baker',
+        )
+        self.idle = User.objects.create_user(
+            username='idle', password='test-pass', first_name='Ida', last_name='Idle',
+        )
+        today = timezone.localdate()
+        self.this_month = date(today.year, today.month, 1)
+        last = self.this_month - timedelta(days=1)
+        self.last_month = date(last.year, last.month, 1)
+
+    def _aware(self, day, hour=12):
+        return timezone.make_aware(datetime(day.year, day.month, day.day, hour))
+
+    def _completed(self, volunteer, name, visit_day, with_report=True):
+        company = Company.objects.create(name=name, city='Reno', industry='Logistics',
+                                         status=Company.STATUS_VISITED)
+        assignment = Assignment.objects.create(
+            company=company, volunteer=volunteer, assigned_by=self.staff,
+            status=Assignment.STATUS_COMPLETED, completed_date=self._aware(visit_day),
+        )
+        if with_report:
+            VisitNote.objects.create(
+                assignment=assignment, visited_by=volunteer,
+                visit_date=self._aware(visit_day), notes='Visit notes ' * 10,
+            )
+        return assignment
+
+    def _active(self, volunteer, name, days_ago):
+        company = Company.objects.create(name=name, status=Company.STATUS_ASSIGNED)
+        assignment = Assignment.objects.create(company=company, volunteer=volunteer,
+                                               assigned_by=self.staff)
+        Assignment.objects.filter(pk=assignment.pk).update(
+            assigned_date=timezone.now() - timedelta(days=days_ago),
+        )
+        return assignment
+
+    def test_volunteer_monthly_report_counts_by_visit_month_and_exports(self):
+        self._completed(self.alice, 'Alpha Co', self.this_month)
+        self._completed(self.alice, 'Beta Co', self.last_month)
+        self._completed(self.alice, 'Gamma Co', self.last_month + timedelta(days=1))
+        self._completed(self.bob, 'Delta Co', self.this_month, with_report=False)
+        # A staff member's visit is not part of the volunteer report.
+        self._completed(self.staff, 'Staff Co', self.this_month)
+        self.client.force_login(self.staff)
+
+        response = self.client.get(reverse('staff_volunteer_monthly'))
+        self.assertEqual(response.status_code, 200)
+        rows = {row['volunteer'].username: row for row in response.context['rows']}
+        self.assertEqual(rows['alice']['counts'][-1], 1)
+        self.assertEqual(rows['alice']['counts'][-2], 2)
+        self.assertEqual(rows['alice']['total'], 3)
+        self.assertEqual(rows['bob']['counts'][-1], 1)
+        self.assertEqual(rows['idle']['total'], 0)
+        self.assertNotIn('report-admin', rows)
+        self.assertEqual(response.context['grand_total'], 4)
+        self.assertEqual(len(response.context['months']), 12)
+
+        export = self.client.get(reverse('staff_volunteer_monthly'), {'export': 'csv'})
+        self.assertEqual(export['Content-Type'], 'text/csv')
+        body = export.content.decode()
+        self.assertIn('Alice Able,', body)
+        self.assertIn(self.this_month.strftime('%b %Y'), body)
+        self.assertTrue(body.strip().splitlines()[-1].startswith('Total,'))
+        self.assertTrue(body.strip().splitlines()[-1].endswith(',4'))
+
+    def test_monthly_report_uses_corrected_visit_date(self):
+        assignment = self._completed(self.alice, 'Moved Co', self.this_month)
+        note = assignment.visit_notes.get()
+        note.visit_date = self._aware(self.last_month)
+        note.save()
+        self.client.force_login(self.staff)
+
+        rows = {
+            row['volunteer'].username: row
+            for row in self.client.get(reverse('staff_volunteer_monthly')).context['rows']
+        }
+        self.assertEqual(rows['alice']['counts'][-1], 0)
+        self.assertEqual(rows['alice']['counts'][-2], 1)
+
+    def test_monthly_report_year_period(self):
+        self._completed(self.alice, 'Alpha Co', self.this_month)
+        self.client.force_login(self.staff)
+        response = self.client.get(reverse('staff_volunteer_monthly'),
+                                   {'period': str(self.this_month.year)})
+        months = response.context['months']
+        self.assertEqual(months[0], date(self.this_month.year, 1, 1))
+        self.assertEqual(months[-1], self.this_month)
+        # Unknown periods fall back to the last 12 months.
+        fallback = self.client.get(reverse('staff_volunteer_monthly'), {'period': '1999'})
+        self.assertEqual(fallback.context['period'], '12')
+
+    def test_monthly_reports_are_staff_only(self):
+        self.client.force_login(self.alice)
+        for url in (reverse('staff_volunteer_monthly'),
+                    reverse('staff_leaderboard_monthly_export')):
+            response = self.client.get(url)
+            self.assertEqual(response.status_code, 302)
+            self.assertIn('/admin/login/', response['Location'])
+
+    def test_leaderboard_monthly_summary_and_staff_export(self):
+        self._completed(self.alice, 'Alpha Co', self.this_month)
+        self._completed(self.alice, 'Beta Co', self.this_month)
+        self._completed(self.bob, 'Delta Co', self.this_month)
+        self._completed(self.bob, 'Echo Co', self.last_month)
+        self._completed(self.staff, 'Staff Co', self.this_month)
+
+        self.client.force_login(self.alice)
+        response = self.client.get(reverse('leaderboard'))
+        current = response.context['monthly'][0]
+        self.assertEqual(current['month'], self.this_month)
+        self.assertEqual(current['total'], 3)
+        self.assertEqual(current['volunteer_count'], 2)
+        self.assertEqual(current['top_volunteers'], ['Alice Able'])
+        self.assertEqual(response.context['monthly'][1]['total'], 1)
+        self.assertEqual(response.context['monthly_total'], 4)
+        self.assertContains(response, 'Companies Visited by Month')
+        # Volunteers see the counts, not the export or the company list.
+        self.assertNotContains(response, reverse('staff_leaderboard_monthly_export'))
+        self.assertNotContains(response, 'Alpha Co')
+
+        self.client.force_login(self.staff)
+        staff_view = self.client.get(reverse('leaderboard'))
+        self.assertContains(staff_view, reverse('staff_leaderboard_monthly_export'))
+        self.assertContains(staff_view, 'Alpha Co')
+        self.assertNotContains(staff_view, 'Staff Co')
+
+        export = self.client.get(reverse('staff_leaderboard_monthly_export'))
+        body = export.content.decode()
+        self.assertEqual(export['Content-Type'], 'text/csv')
+        self.assertIn(f'{self.this_month.strftime("%b %Y")},3,2,Alice Able', body)
+        self.assertIn('Total,4', body)
+        self.assertIn('Echo Co', body)
+        self.assertNotIn('Staff Co', body)
+
+    def test_volunteer_detail_filters_companies_by_status(self):
+        self._completed(self.alice, 'Done Co', self.this_month)
+        self._active(self.alice, 'Working Co', 5)
+        lost = self._active(self.alice, 'Gone Co', 20)
+        Assignment.objects.filter(pk=lost.pk).update(status=Assignment.STATUS_LOST)
+        self.client.force_login(self.staff)
+        url = reverse('staff_volunteer_detail', args=[self.alice.pk])
+
+        expected = {
+            'all': {'Done Co', 'Working Co', 'Gone Co'},
+            'active': {'Working Co'},
+            'completed': {'Done Co'},
+            'lost': {'Gone Co'},
+            'bogus': {'Done Co', 'Working Co', 'Gone Co'},
+        }
+        for status, names in expected.items():
+            response = self.client.get(url, {'status': status})
+            shown = {a.company.name for a in response.context['assignments']}
+            self.assertEqual(shown, names, status)
+
+        roster = self.client.get(reverse('staff_volunteers'))
+        self.assertContains(roster, f'{url}?status=completed#assignments')
+        self.assertContains(roster, f'{url}?status=lost#assignments')
+        self.assertContains(roster, reverse('staff_volunteer_monthly'))
+
+    def test_dashboard_overdue_drilldown_lists_overdue_companies(self):
+        self._active(self.alice, 'Stale Co', 60)
+        self._active(self.alice, 'Fresh Co', 10)
+        self._active(self.bob, 'Bob Stale Co', 50)
+        self._active(self.idle, 'New Co', 5)
+        self.client.force_login(self.staff)
+
+        response = self.client.get(reverse('staff_dashboard'))
+        self.assertEqual(response.context['overdue_count'], 2)
+        overdue = {v.username: v for v in response.context['overdue_volunteers']}
+        self.assertEqual(set(overdue), {'alice', 'bob'})
+        self.assertEqual([a.company.name for a in overdue['alice'].overdue_assignments], ['Stale Co'])
+        self.assertEqual([a.company.name for a in overdue['bob'].overdue_assignments], ['Bob Stale Co'])
+        self.assertContains(response, f'id="overdue-{self.alice.pk}"')
+        self.assertContains(response, reverse('staff_company_detail', args=[
+            overdue['alice'].overdue_assignments[0].company.pk]))
+        self.assertNotContains(response, f'id="overdue-{self.idle.pk}"')
+
+    def test_dashboard_overdue_count_is_not_capped_at_list_size(self):
+        for i in range(10):
+            vol = User.objects.create_user(username=f'late{i}', password='x', first_name=f'Late{i}')
+            self._active(vol, f'Late Co {i}', 60)
+        self.client.force_login(self.staff)
+        response = self.client.get(reverse('staff_dashboard'))
+        self.assertEqual(response.context['overdue_count'], 10)
+        self.assertEqual(len(response.context['overdue_volunteers']), 8)

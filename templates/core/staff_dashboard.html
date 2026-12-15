@@ -50,12 +50,13 @@
     </div>
   </div>
   <div class="col-6 col-md-4 col-xl-2">
-    <div class="card h-100 {% if overdue_count %}border-danger{% endif %}">
+    <a href="{% url 'staff_volunteers' %}?status=overdue"
+       class="card h-100 text-decoration-none {% if overdue_count %}border-danger{% endif %}">
       <div class="card-body text-center py-3">
         <div class="fw-bold fs-3 {% if overdue_count %}text-danger{% else %}text-muted{% endif %}">{{ overdue_count }}</div>
         <div class="text-muted small">Overdue Volunteers</div>
       </div>
-    </div>
+    </a>
   </div>
   <div class="col-6 col-md-4 col-xl-2">
     <a href="{% url 'staff_volunteers' %}?status=bbv_overdue"
@@ -195,7 +196,11 @@
           <li class="list-group-item px-3 py-2">
             <div class="d-flex justify-content-between align-items-center">
               <div>
-                <div class="fw-semibold small">{{ vol.get_full_name|default:vol.username }}</div>
+                <a href="#overdue-{{ vol.pk }}" class="fw-semibold small text-decoration-none d-inline-block"
+                   data-bs-toggle="collapse" role="button" aria-expanded="false" aria-controls="overdue-{{ vol.pk }}">
+                  <i class="bi bi-chevron-down me-1"></i>{{ vol.get_full_name|default:vol.username }}
+                  <span class="text-muted fw-normal">({{ vol.overdue_assignments|length }} compan{{ vol.overdue_assignments|length|pluralize:"y,ies" }})</span>
+                </a>
                 {% if vol.last_visit %}
                 <div class="text-muted" style="font-size:.75rem;">Last visit {{ vol.last_visit|timesince }} ago</div>
                 {% else %}
@@ -205,6 +210,22 @@
               <span class="badge bg-danger rounded-pill"
                     data-bs-toggle="tooltip"
                     data-bs-title="Has an active assignment but no visit logged in the past 45 days">Overdue</span>
+            </div>
+            <div class="collapse mt-2" id="overdue-{{ vol.pk }}">
+              <ul class="list-unstyled small mb-1 ps-3 border-start">
+                {% for a in vol.overdue_assignments %}
+                <li class="py-1">
+                  <a href="{% url 'staff_company_detail' a.company.pk %}" class="text-decoration-none fw-semibold">{{ a.company.name }}</a>
+                  <div class="text-muted" style="font-size:.75rem;">
+                    Assigned {{ a.assigned_date|date:"M j, Y" }} ({{ a.assigned_date|timesince }} ago)
+                    · {{ a.attempt_count }} contact attempt{{ a.attempt_count|pluralize }}
+                  </div>
+                </li>
+                {% endfor %}
+              </ul>
+              <a href="{% url 'staff_volunteer_detail' vol.pk %}?status=active#assignments" class="small text-decoration-none ms-3">
+                View volunteer <i class="bi bi-arrow-right"></i>
+              </a>
             </div>
           </li>
           {% endfor %}

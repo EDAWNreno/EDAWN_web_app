@@ -12,7 +12,12 @@
   </nav>
   <div class="d-flex justify-content-between align-items-center">
     <h4 class="mb-0 fw-bold"><i class="bi bi-people me-2"></i>Volunteer Roster</h4>
-    <span class="badge rounded-pill fs-6" style="background:var(--edawn-blue);">{{ total_count }} volunteers</span>
+    <div class="d-flex gap-2 align-items-center">
+      <a href="{% url 'staff_volunteer_monthly' %}" class="btn btn-sm btn-outline-secondary">
+        <i class="bi bi-calendar3 me-1"></i>Completed by Month
+      </a>
+      <span class="badge rounded-pill fs-6" style="background:var(--edawn-blue);">{{ total_count }} volunteers</span>
+    </div>
   </div>
 </div>
 
@@ -89,21 +94,21 @@
           </td>
           <td class="text-center">
             {% if vol.active_count %}
-            <span class="badge rounded-pill" style="background:var(--edawn-teal);">{{ vol.active_count }}</span>
+            <a href="{% url 'staff_volunteer_detail' vol.pk %}?status=active#assignments" class="badge rounded-pill" style="background:var(--edawn-teal); text-decoration-none" title="View active companies">{{ vol.active_count }}</a>
             {% else %}
             <span class="text-muted">—</span>
             {% endif %}
           </td>
           <td class="text-center">
             {% if vol.completed_count %}
-            <span class="badge bg-success rounded-pill">{{ vol.completed_count }}</span>
+            <a href="{% url 'staff_volunteer_detail' vol.pk %}?status=completed#assignments" class="badge bg-success rounded-pill text-decoration-none" title="View completed companies">{{ vol.completed_count }}</a>
             {% else %}
             <span class="text-muted">—</span>
             {% endif %}
           </td>
           <td class="text-center">
             {% if vol.lost_count %}
-            <span class="badge bg-danger rounded-pill">{{ vol.lost_count }}</span>
+            <a href="{% url 'staff_volunteer_detail' vol.pk %}?status=lost#assignments" class="badge bg-danger rounded-pill text-decoration-none" title="View lost companies">{{ vol.lost_count }}</a>
             {% else %}
             <span class="text-muted">—</span>
             {% endif %}
@@ -184,7 +189,7 @@
         </tr>
         {% empty %}
         <tr>
-          <td colspan="6" class="text-center text-muted py-5">
+          <td colspan="9" class="text-center text-muted py-5">
             <i class="bi bi-people fs-2 d-block mb-2"></i>
             No volunteers found.
           </td>
