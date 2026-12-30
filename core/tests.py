@@ -927,6 +927,19 @@ class CompanyManagementTests(TestCase):
         self.assertNotContains(response, 'Import complete')
         self.assertFalse(Company.objects.filter(name='Header Problem Co').exists())
 
+    def test_csv_import_ignores_spaces_around_header_names(self):
+        response = self._post_import_csv(
+            b'name , industry,state,last visit\n'
+            b'Trailing Space Co,Logistics/Distribution,NV ,4/17/2024\n'
+        )
+
+        self.assertContains(response, 'Import complete: 1 created')
+        self.assertNotContains(response, 'not recognized')
+        company = Company.objects.get(name='Trailing Space Co')
+        self.assertEqual(company.industry, 'Logistics/Distribution')
+        self.assertEqual(company.state, 'NV')
+        self.assertEqual(company.imported_last_visit_date, date(2024, 4, 17))
+
     def test_csv_import_suggests_lowercase_for_miscased_headers(self):
         response = self._post_import_csv(b'Name\nMiscased Co\n')
 

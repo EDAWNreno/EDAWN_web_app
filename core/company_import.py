@@ -75,6 +75,15 @@ def _is_recognized_column(column):
     )
 
 
+def _normalize_header(column):
+    """Trim stray spaces, and accept "last visit" for "last_visit"."""
+    column = (column or '').strip()
+    underscored = re.sub(r'\s+', '_', column)
+    if underscored != column and _is_recognized_column(underscored):
+        return underscored
+    return column
+
+
 def _suggest_column(column):
     if column.strip().lower() != column and _is_recognized_column(column.strip().lower()):
         return column.strip().lower()
@@ -225,10 +234,13 @@ def import_companies_from_csv(decoded, overwrite):
     from .models import Company
 
     reader = csv.DictReader(io.StringIO(decoded))
-    columns = [(column or '').strip() for column in (reader.fieldnames or [])]
+    columns = [_normalize_header(column) for column in (reader.fieldnames or [])]
     if not any(columns):
         raise CSVImportError('This file is empty. The first row must contain column headers.')
-    if 'name' not in reader.fieldnames:
+    # Spreadsheets often leave invisible spaces around header names ("name ")
+    # or use spaces for underscores ("last visit"). Match on the cleaned names.
+    reader.fieldnames = columns
+    if 'name' not in columns:
         found = ', '.join(_describe_column(column) for column in columns if column)
         raise CSVImportError(
             'No companies were imported because this file has no "name" column, '
